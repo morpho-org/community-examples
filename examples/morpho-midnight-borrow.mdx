@@ -5,7 +5,7 @@ sidebarTitle: "Morpho Midnight integration"
 
 ## Overview
 
-[Morpho Midnight](https://docs.morpho.org/learn/concepts/midnight/) lets borrowers take fixed-rate, fixed-maturity loans against collateral. This guide uses a policy-controlled, non-root **Turnkey** account to supply WETH and borrow USDC from existing lend offers on Base. It then reads the position, prepays the loan at face value, and withdraws the collateral. This direct market borrow does not require a vault deposit or a vault adapter.
+[Morpho Midnight](https://docs.morpho.org/learn/concepts/midnight/) lets borrowers take fixed-rate, fixed-maturity loans against collateral. This guide uses a policy-controlled, non-root **Turnkey** account to supply WETH and borrow USDC from existing lend offers on Base. It then reads the position, prepays the loan at face value, and withdraws the collateral.
 
 The example uses real mainnet contracts. **Use a dedicated test wallet, tiny amounts, and funds you can afford to lose. Borrowing creates liquidation risk, including if debt is unpaid at maturity. Transaction fees apply. Never use a raw wallet private key or mnemonic in this flow.** Read [Morpho's Disclaimer](https://morpho.org/disclaimers/) before proceeding.
 
@@ -17,7 +17,7 @@ Follow the [Turnkey Quickstart](https://docs.turnkey.com/getting-started/quickst
 
 - A Turnkey organization, root API user, and Ethereum wallet account.
 - A separate API user removed from the root quorum, with no other policies granting broader signing rights. This non-root user signs the transactions, so Turnkey evaluates the policies on each signing request.
-- The wallet address in `TURNKEY_SIGN_WITH`, 0.001 WETH for collateral, and ETH for Base gas. Keep the 1 USDC you borrow and fund the difference between proceeds and face value with a small additional USDC balance. This example caps total repayment at 2 USDC.
+- The wallet address in `TURNKEY_SIGN_WITH`, 0.001 WETH for collateral, and ETH for Base gas. Keep the 1 USDC you borrow and fund the difference between proceeds and face value with a small additional USDC balance. In the selected USDC market, a repayment call can spend up to 2 USDC; this is not a cumulative limit.
 - A Base RPC endpoint. The example does not sponsor gas.
 
 Keep both users' API credentials server-side. Use the root credentials only for policy setup. Save the snippets under the file names indicated. With Node.js 24 or later and the appropriate environment variables loaded, run `node policy.mts` once, then `node borrow.mts` with the non-root credentials.
@@ -66,6 +66,7 @@ export const MIDNIGHT = getChainAddress(chainId, "midnight");
 export const BUNDLES = getChainAddress(chainId, "midnightBundlesV2");
 export const COLLATERAL = parseUnits("0.001", 18);
 export const BORROW = parseUnits("1", 6);
+export const MAX_DEBT = parseUnits("1.25", 6);
 export const MAX_REPAY = parseUnits("2", 6);
 
 export const approval = getAbiItem({ abi: erc20Abi, name: "approve" });
@@ -92,7 +93,7 @@ Run this one-time setup as `policy.mts` with the **root** API client:
 import { Turnkey } from "@turnkey/sdk-server";
 import {
   approval, authorize, open, close, selectors, owner, chainId,
-  WETH, USDC, MIDNIGHT, BUNDLES, COLLATERAL, BORROW, MAX_REPAY,
+  WETH, USDC, MIDNIGHT, BUNDLES, COLLATERAL, BORROW, MAX_DEBT, MAX_REPAY,
 } from "./config.mts";
 
 const rootClient = new Turnkey({
@@ -143,7 +144,7 @@ const policies = [
     name: "Allow Midnight collateral supply and borrow",
     to: BUNDLES,
     selector: selectors.open,
-    args: `${arg("targetSellerAssets")} == ${BORROW} && ${arg("maxUnits")} <= ${MAX_REPAY} && ${arg("receiver")} == '${owner}' && ${arg("referralFeePct")} == 0`,
+    args: `${arg("targetSellerAssets")} == ${BORROW} && ${arg("maxUnits")} <= ${MAX_DEBT} && ${arg("receiver")} == '${owner}' && ${arg("referralFeePct")} == 0`,
   },
   {
     name: "Allow Midnight repayment and collateral withdrawal",
@@ -164,9 +165,9 @@ for (const policy of policies) {
 }
 ```
 
-Turnkey's [smart contract interfaces](https://docs.turnkey.com/features/policies/smart-contract-interfaces) expose named arguments. Its [Ethereum policy examples](https://docs.turnkey.com/features/policies/examples/ethereum) cover numeric arguments and tuple arrays. The borrow rule uses two top-level arguments after the market tuple: `targetSellerAssets` fixes proceeds at 1 USDC, and `maxUnits` caps face-value debt at 2 USDC per call. That caps debt relative to proceeds, not APR across different maturities. The script below applies a tighter, maturity-specific 15% APR ceiling through the bundle's own debt limit.
+Turnkey's [smart contract interfaces](https://docs.turnkey.com/features/policies/smart-contract-interfaces) expose named arguments. The borrow rule checks `targetSellerAssets` and `maxUnits` after the market tuple. For a USDC market, this means exactly 1 USDC in proceeds and at most 1.25 USDC in face-value debt per signed borrow. The separate repayment cap is 2 USDC per signed repayment in that market. Neither is a cumulative or APR limit. The script below sets a tighter debt cap based on a 15% APR ceiling and the selected maturity.
 
-These policies do not inspect the market tuple or nested offers. Test this exact ABI in your Turnkey organization before funding the wallet: check that an in-bounds call is allowed and that an out-of-bounds call is rejected. Recheck the policies and decoded SDK output whenever dependencies change.
+The policies do not check the market's loan token, collateral, oracle, or maturity, or inspect nested offers. The bundle limits are raw amounts in the market's loan token, not necessarily USDC. A leaked non-root key could make repeated allowed calls; the limits apply per transaction, not across the wallet's balances. Before funding, test the exact ABI in your Turnkey organization: confirm that in-bounds borrow and repayment calls are allowed and out-of-bounds calls are rejected. Recheck the policies and decoded SDK output whenever dependencies change.
 
 ---
 
@@ -181,7 +182,7 @@ Save as `quote.mts`. Set the debt limit using the shortest possible term before 
 ```tsx
 import { MidnightApi, MidnightApiError } from "@morpho-org/morpho-sdk/midnight-api";
 import { isHex, size, type Hex } from "viem";
-import { BORROW, MAX_REPAY, USDC, WETH, chainId, owner } from "./config.mts";
+import { BORROW, MAX_DEBT, USDC, WETH, chainId, owner } from "./config.mts";
 
 const API = "https://api.morpho.org/v0/midnight";
 const WAD = 10n ** 18n;
@@ -191,7 +192,7 @@ const MAX_APR_BPS = 1_500n;
 export function maxDebtUnits(seconds: bigint) {
   if (seconds <= 0n) throw new Error("The borrow deadline must precede maturity");
   const rateBound = BORROW + (BORROW * MAX_APR_BPS * seconds) / (10_000n * YEAR);
-  return rateBound < MAX_REPAY ? rateBound : MAX_REPAY;
+  return rateBound < MAX_DEBT ? rateBound : MAX_DEBT;
 }
 
 type MarketPage = { cursor: string | null; data: { market_id: Hex; maturity: number }[] };
@@ -416,7 +417,7 @@ console.log({
 
 ## Fully repay and withdraw collateral
 
-This loan is **prepayable**. Close it before maturity by paying the full face value, without taking an order-book offer. This direct route does not give an early repayment discount. Read the position again, check the wallet's USDC balance, and use full repayment with a finite spending limit. The bundle repays first and then withdraws the WETH.
+This loan is **prepayable**. Close it before maturity by paying the full face value without taking an order-book offer. The debt is fixed at face value and does not shrink if you repay early, so direct prepayment costs the full term's interest. Read the position again, check the wallet's USDC balance, and use full repayment with a finite spending limit. The bundle repays first and then withdraws the WETH.
 
 ```tsx
 const latest = await client.getBlock();
