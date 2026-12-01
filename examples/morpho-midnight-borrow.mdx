@@ -1,0 +1,487 @@
+---
+title: 'Use Turnkey wallets with Morpho Midnight'
+sidebarTitle: "Morpho Midnight integration"
+---
+
+## Overview
+
+[Morpho Midnight](https://docs.morpho.org/learn/concepts/midnight/) lets borrowers take fixed-rate, fixed-maturity loans against collateral. This guide uses a policy-controlled, non-root **Turnkey** account to supply WETH and borrow USDC from existing lend offers on Base. It then reads the position, prepays the loan at face value, and withdraws the collateral.
+
+The example uses real mainnet contracts. **Use a dedicated test wallet, tiny amounts, and funds you can afford to lose. Borrowing creates liquidation risk, including if debt is unpaid at maturity. Transaction fees apply. Never use a raw wallet private key or mnemonic in this flow.** Read [Morpho's Disclaimer](https://morpho.org/disclaimers/) before proceeding.
+
+---
+
+## Getting started
+
+Follow the [Turnkey Quickstart](https://docs.turnkey.com/getting-started/quickstart) and prepare:
+
+- A Turnkey organization, root API user, and Ethereum wallet account.
+- A separate API user removed from the root quorum, with no other policies granting broader signing rights. This non-root user signs the transactions, so Turnkey evaluates the policies on each signing request.
+- The wallet address in `TURNKEY_SIGN_WITH`, 0.001 WETH for collateral, and ETH for Base gas. Keep the 1 USDC you borrow and fund the difference between proceeds and face value with a small additional USDC balance. In the selected USDC market, a repayment call can spend up to 2 USDC; this is not a cumulative limit.
+- A Base RPC endpoint. The example does not sponsor gas.
+
+Keep both users' API credentials server-side. Use the root credentials only for policy setup. Save the snippets under the file names indicated. With Node.js 24 or later and the appropriate environment variables loaded, run `node policy.mts` once, then `node borrow.mts` with the non-root credentials.
+
+```bash
+TURNKEY_API_BASE_URL=https://api.turnkey.com
+TURNKEY_ORGANIZATION_ID=
+TURNKEY_ROOT_API_PUBLIC_KEY=
+TURNKEY_ROOT_API_PRIVATE_KEY=
+TURNKEY_NONROOT_API_PUBLIC_KEY=
+TURNKEY_NONROOT_API_PRIVATE_KEY=
+TURNKEY_NONROOT_USER_ID=
+TURNKEY_SIGN_WITH=
+BASE_RPC_URL=
+```
+
+---
+
+## Install dependencies
+
+These versions were used to compile the snippets:
+
+```bash
+npm install @morpho-org/morpho-sdk@10.4.0 @turnkey/sdk-server@8.11.0 @turnkey/viem@0.14.52 viem@2.58.8
+```
+
+---
+
+## Create a policy with the root client
+
+The SDK builds token approvals to WETH or USDC, a one-time authorization to Midnight, and combined actions to MidnightBundlesV2. The addresses come from the SDK's Base deployment registry. The transaction script also checks the targets and selectors in the built transactions before signing.
+
+Save the shared settings as `config.mts`:
+
+```tsx
+import { getChainAddress } from "@morpho-org/morpho-sdk/addresses";
+import { midnightAbi, midnightBundlesV2Abi } from "@morpho-org/morpho-sdk/midnight/abis";
+import { erc20Abi, getAbiItem, getAddress, parseUnits, toFunctionSelector } from "viem";
+import { base } from "viem/chains";
+
+export const chainId = base.id;
+export const owner = getAddress(process.env.TURNKEY_SIGN_WITH!);
+export const WETH = getChainAddress(chainId, "wNative");
+export const USDC = getChainAddress(chainId, "usdc");
+export const MIDNIGHT = getChainAddress(chainId, "midnight");
+export const BUNDLES = getChainAddress(chainId, "midnightBundlesV2");
+export const COLLATERAL = parseUnits("0.001", 18);
+export const BORROW = parseUnits("1", 6);
+export const MAX_DEBT = parseUnits("1.25", 6);
+export const MAX_REPAY = parseUnits("2", 6);
+
+export const approval = getAbiItem({ abi: erc20Abi, name: "approve" });
+export const authorize = getAbiItem({ abi: midnightAbi, name: "setIsAuthorized" });
+export const open = getAbiItem({
+  abi: midnightBundlesV2Abi,
+  name: "midnightBundlesV2SupplyCollateralAndSellWithAssetsTarget",
+});
+export const close = getAbiItem({
+  abi: midnightBundlesV2Abi,
+  name: "midnightBundlesV2BuyWithUnitsTargetAndWithdrawCollateral",
+});
+export const selectors = {
+  approval: toFunctionSelector(approval),
+  authorize: toFunctionSelector(authorize),
+  open: toFunctionSelector(open),
+  close: toFunctionSelector(close),
+};
+```
+
+Run this one-time setup as `policy.mts` with the **root** API client:
+
+```tsx
+import { Turnkey } from "@turnkey/sdk-server";
+import {
+  approval, authorize, open, close, selectors, owner, chainId,
+  WETH, USDC, MIDNIGHT, BUNDLES, COLLATERAL, BORROW, MAX_DEBT, MAX_REPAY,
+} from "./config.mts";
+
+const rootClient = new Turnkey({
+  apiBaseUrl: process.env.TURNKEY_API_BASE_URL!,
+  apiPublicKey: process.env.TURNKEY_ROOT_API_PUBLIC_KEY!,
+  apiPrivateKey: process.env.TURNKEY_ROOT_API_PRIVATE_KEY!,
+  defaultOrganizationId: process.env.TURNKEY_ORGANIZATION_ID!,
+}).apiClient();
+
+for (const { address, label, abi } of [
+  { address: WETH, label: "Base WETH approve", abi: [approval] },
+  { address: USDC, label: "Base USDC approve", abi: [approval] },
+  { address: MIDNIGHT, label: "Base Midnight authorization", abi: [authorize] },
+  { address: BUNDLES, label: "Base MidnightBundlesV2", abi: [open, close] },
+]) {
+  await rootClient.createSmartContractInterface({
+    smartContractAddress: address,
+    smartContractInterface: JSON.stringify(abi),
+    type: "SMART_CONTRACT_INTERFACE_TYPE_ETHEREUM",
+    label,
+    notes: "Interface for the Morpho Midnight borrow example",
+  });
+}
+
+const scope = `activity.kind == 'SIGN_TRANSACTION' && eth.tx.chain_id == ${chainId} && eth.tx.from == '${owner}' && eth.tx.value == 0`;
+const consensus = `approvers.any(user, user.id == '${process.env.TURNKEY_NONROOT_USER_ID!}')`;
+const arg = (name: string) => `eth.tx.contract_call_args['${name}']`;
+const policies = [
+  {
+    name: "Allow bounded WETH approval for Midnight",
+    to: WETH,
+    selector: selectors.approval,
+    args: `${arg("spender")} == '${BUNDLES}' && ${arg("amount")} <= ${COLLATERAL}`,
+  },
+  {
+    name: "Allow bounded USDC approval for Midnight",
+    to: USDC,
+    selector: selectors.approval,
+    args: `${arg("spender")} == '${BUNDLES}' && ${arg("amount")} <= ${MAX_REPAY}`,
+  },
+  {
+    name: "Allow Midnight bundle authorization",
+    to: MIDNIGHT,
+    selector: selectors.authorize,
+    args: `${arg("authorized")} == '${BUNDLES}' && ${arg("newIsAuthorized")} == true && ${arg("onBehalf")} == '${owner}'`,
+  },
+  {
+    name: "Allow Midnight collateral supply and borrow",
+    to: BUNDLES,
+    selector: selectors.open,
+    args: `${arg("targetSellerAssets")} == ${BORROW} && ${arg("maxUnits")} <= ${MAX_DEBT} && ${arg("receiver")} == '${owner}' && ${arg("referralFeePct")} == 0`,
+  },
+  {
+    name: "Allow Midnight repayment and collateral withdrawal",
+    to: BUNDLES,
+    selector: selectors.close,
+    args: `${arg("maxBuyerAssets")} <= ${MAX_REPAY} && ${arg("reduceOnly")} == true && ${arg("repayEnabled")} == true && ${arg("collateralReceiver")} == '${owner}' && ${arg("referralFeePct")} == 0`,
+  },
+];
+
+for (const policy of policies) {
+  await rootClient.createPolicy({
+    policyName: policy.name,
+    condition: `${scope} && eth.tx.to == '${policy.to}' && eth.tx.function_signature == '${policy.selector}' && ${policy.args}`,
+    effect: "EFFECT_ALLOW",
+    consensus,
+    notes: "Non-root Morpho Midnight signing policy",
+  });
+}
+```
+
+Turnkey's [smart contract interfaces](https://docs.turnkey.com/features/policies/smart-contract-interfaces) expose named arguments. The borrow rule checks `targetSellerAssets` and `maxUnits` after the market tuple. For a USDC market, this means exactly 1 USDC in proceeds and at most 1.25 USDC in face-value debt per signed borrow. The separate repayment cap is 2 USDC per signed repayment in that market. Neither is a cumulative or APR limit. The script below sets a tighter debt cap based on a 15% APR ceiling and the selected maturity.
+
+The policies do not check the market's loan token, collateral, oracle, or maturity, or inspect nested offers. The bundle limits are raw amounts in the market's loan token, not necessarily USDC. A leaked non-root key could make repeated allowed calls; the limits apply per transaction, not across the wallet's balances. Before funding, test the exact ABI in your Turnkey organization: confirm that in-bounds borrow and repayment calls are allowed and out-of-bounds calls are rejected. Recheck the policies and decoded SDK output whenever dependencies change.
+
+---
+
+## Discover a market and quote the fixed rate
+
+The [Midnight REST API](https://api.morpho.org/midnight/docs/swagger/json) lists markets and quotes lender bids. Find listed Base markets with USDC as the loan token, WETH as an accepted collateral, and more than 30 days until maturity. Try them in maturity order until one can quote a 1 USDC borrow within the example's rate limit.
+
+Each debt unit is payable as one loan-token base unit. For a WAD-scaled quote price `p`, the indicative simple fixed APR is `(1e18 / p − 1) × 31,536,000 / secondsToMaturity`. The best average quote price gives the displayed rate; the worst average price is used to screen the quote. This is not a promise of a fill or of the final cost.
+
+Save as `quote.mts`. Set the debt limit using the shortest possible term before the transaction deadline, rounding the allowed debt down.
+
+```tsx
+import { MidnightApi, MidnightApiError } from "@morpho-org/morpho-sdk/midnight-api";
+import { isHex, size, type Hex } from "viem";
+import { BORROW, MAX_DEBT, USDC, WETH, chainId, owner } from "./config.mts";
+
+const API = "https://api.morpho.org/v0/midnight";
+const WAD = 10n ** 18n;
+const YEAR = 365n * 86_400n;
+const MAX_APR_BPS = 1_500n;
+
+export function maxDebtUnits(seconds: bigint) {
+  if (seconds <= 0n) throw new Error("The borrow deadline must precede maturity");
+  const rateBound = BORROW + (BORROW * MAX_APR_BPS * seconds) / (10_000n * YEAR);
+  return rateBound < MAX_DEBT ? rateBound : MAX_DEBT;
+}
+
+type MarketPage = { cursor: string | null; data: { market_id: Hex; maturity: number }[] };
+
+export async function findQuote(now: bigint) {
+  const url = new URL(`${API}/markets`);
+  url.search = new URLSearchParams({
+    chain_ids: String(chainId),
+    loan_assets: USDC,
+    collateral_assets: WETH,
+    listed: "true",
+    maturity_gte: String(now + 30n * 86_400n + 1n),
+    sort_by: "maturity",
+    sort_direction: "asc",
+  }).toString();
+
+  const deadline = now + 300n;
+  let cursor: string | null = null;
+  do {
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Market discovery failed (HTTP ${response.status})`);
+    const page: MarketPage = await response.json();
+
+    for (const { market_id: marketId, maturity } of page.data) {
+      if (!isHex(marketId) || size(marketId) !== 32 || !Number.isSafeInteger(maturity)) {
+        throw new Error("Unexpected market ID or maturity");
+      }
+      const remaining = BigInt(maturity) - now;
+      if (remaining <= 30n * 86_400n) continue;
+
+      const quote = await MidnightApi.fetchBookQuote({
+        baseUrl: API, marketId, side: "bids", assets: BORROW, taker: owner, limit: 8,
+      }).catch((error: unknown) => {
+        if (error instanceof MidnightApiError && error.status === 422) return undefined;
+        throw error;
+      });
+      if (!quote) continue;
+
+      const { averageBestPrice, averageWorstPrice, availableAssets, takeableOffers } = quote.data;
+      const maxUnits = maxDebtUnits(BigInt(maturity) - deadline);
+      const best = BigInt(averageBestPrice);
+      const worst = BigInt(averageWorstPrice);
+      if (
+        BigInt(availableAssets) < BORROW || takeableOffers.length === 0 ||
+        worst <= 0n || best < worst || BORROW * WAD > maxUnits * worst
+      ) continue;
+
+      const validThrough = takeableOffers.reduce(
+        (end, offer) => offer.validUntil < end ? offer.validUntil : end,
+        deadline,
+      );
+      if (validThrough <= now) continue;
+
+      const aprBps = ((WAD - best) * YEAR * 10_000n) / (best * remaining);
+      return {
+        marketId, maturity: BigInt(maturity), deadline: validThrough, maxUnits, takeableOffers,
+        quotedAprPercent: (Number(aprBps) / 100).toFixed(2),
+      };
+    }
+    cursor = page.cursor;
+  } while (cursor);
+
+  throw new Error("No listed Base market can quote this USDC borrow within the rate limit");
+}
+```
+
+---
+
+## Supply collateral and borrow
+
+Use the **non-root** credentials to create a Turnkey-backed viem account. Read the market, position, and oracle prices at the same Base block to check collateral requirements. Start from an empty position so the bundle does not withdraw existing credit instead of creating debt.
+
+Save this snippet and the next two, in order, in `borrow.mts`. The SDK may request unlimited token approvals. Verify the spender, then replace the approval with the exact amount this example needs. Confirm each prerequisite before simulating and sending the atomic supply-and-borrow transaction.
+
+```tsx
+import { morphoViemExtension } from "@morpho-org/morpho-sdk";
+import { Turnkey } from "@turnkey/sdk-server";
+import { createAccount } from "@turnkey/viem";
+import assert from "node:assert/strict";
+import { createInterface } from "node:readline/promises";
+import {
+  createWalletClient, decodeFunctionData, encodeFunctionData, formatUnits, http,
+  isAddressEqual, maxUint256, nonceManager, parseAbi, publicActions, zeroAddress,
+  type Address, type Hex,
+} from "viem";
+import { base } from "viem/chains";
+import {
+  approval, authorize, open, close, selectors, chainId, owner,
+  WETH, USDC, MIDNIGHT, BUNDLES, COLLATERAL, BORROW, MAX_REPAY,
+} from "./config.mts";
+import { findQuote } from "./quote.mts";
+
+const organizationId = process.env.TURNKEY_ORGANIZATION_ID!;
+const turnkey = new Turnkey({
+  apiBaseUrl: process.env.TURNKEY_API_BASE_URL!,
+  apiPublicKey: process.env.TURNKEY_NONROOT_API_PUBLIC_KEY!,
+  apiPrivateKey: process.env.TURNKEY_NONROOT_API_PRIVATE_KEY!,
+  defaultOrganizationId: organizationId,
+});
+const account = await createAccount({ client: turnkey.apiClient(), organizationId, signWith: owner });
+account.nonceManager = nonceManager;
+const client = createWalletClient({ account, chain: base, transport: http(process.env.BASE_RPC_URL!) })
+  .extend(publicActions)
+  .extend(morphoViemExtension({ supportSignature: false }));
+const midnight = client.morpho.midnight(chainId);
+assert.equal(await client.getChainId(), chainId);
+assert(isAddressEqual(account.address, owner));
+
+type Call = { readonly to: Address; readonly data: Hex; readonly value: bigint };
+
+async function sendAndConfirm(tx: Call, deadline: bigint) {
+  assert.equal(tx.value, 0n);
+  assert.equal(await client.getChainId(), chainId);
+  if ((await client.getBlock()).timestamp >= deadline) {
+    throw new Error("Transaction expired; get a fresh quote or position");
+  }
+  await client.call({ to: tx.to, data: tx.data, value: tx.value, account: owner });
+  const hash = await client.sendTransaction({ to: tx.to, data: tx.data, value: tx.value, account });
+  const receipt = await client.waitForTransactionReceipt({ hash, confirmations: 2 });
+  if (receipt.status !== "success") throw new Error(`Transaction reverted: ${hash}`);
+  return receipt.blockNumber;
+}
+
+async function sendRequirement(tx: Call, token: Address, amount: bigint, deadline: bigint) {
+  assert.equal(tx.value, 0n);
+  if (isAddressEqual(tx.to, token)) {
+    const { args: [spender, sdkAmount] } = decodeFunctionData({ abi: [approval], data: tx.data });
+    assert(isAddressEqual(spender, BUNDLES) && sdkAmount >= amount);
+    assert(amount > 0n && amount <= (isAddressEqual(token, WETH) ? COLLATERAL : MAX_REPAY));
+    return sendAndConfirm({
+      ...tx, data: encodeFunctionData({ abi: [approval], args: [BUNDLES, amount] }),
+    }, deadline);
+  }
+
+  assert(isAddressEqual(tx.to, MIDNIGHT));
+  const { args: [authorized, enabled, onBehalf] } = decodeFunctionData({ abi: [authorize], data: tx.data });
+  assert(isAddressEqual(authorized, BUNDLES) && enabled && isAddressEqual(onBehalf, owner));
+  return sendAndConfirm(tx, deadline);
+}
+
+async function confirm(message: string) {
+  const input = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    if ((await input.question(`${message} Type yes to continue: `)) !== "yes") {
+      throw new Error("Cancelled without signing this step");
+    }
+  } finally {
+    input.close();
+  }
+}
+
+const block = await client.getBlock();
+const quote = await findQuote(block.timestamp);
+const positionAt = (blockNumber: bigint) => midnight.getPositionData({
+  marketId: quote.marketId, accountAddress: owner, parameters: { blockNumber },
+});
+const before = await positionAt(block.number);
+const marketData = before.market;
+const { loanToken, maturity, collateralParams } = marketData.params;
+const wethIndex = collateralParams.findIndex(({ token }) => isAddressEqual(token, WETH));
+assert(wethIndex >= 0 && isAddressEqual(loanToken, USDC) && maturity === quote.maturity);
+assert(before.debt === 0n && before.credit === 0n && before.collateral.every((assets) => assets === 0n));
+
+const oracleAbi = parseAbi(["function price() view returns (uint256)"]);
+const collateralPrices = await Promise.all(collateralParams.map(({ oracle }) =>
+  client.readContract({ address: oracle, abi: oracleAbi, functionName: "price", blockNumber: block.number }),
+));
+const openPosition = midnight.supplyCollateralTakeBorrow({
+  marketData,
+  positionData: before,
+  collateralPrices,
+  accountAddress: owner,
+  target: { type: "assets", assets: BORROW, maxUnits: quote.maxUnits },
+  collateralSupplies: [{ collateralIndex: BigInt(wethIndex), assets: COLLATERAL }],
+  takeableOffers: quote.takeableOffers,
+  deadline: quote.deadline,
+});
+const openTx = openPosition.buildTx();
+assert(isAddressEqual(openTx.to, BUNDLES) && openTx.data.slice(0, 10) === selectors.open);
+const { args: openArgs } = decodeFunctionData({ abi: [open], data: openTx.data });
+const [, assetsOut, debtCap, reduceOnly, receiver, supplies, , fee, , deadline, wrappedNative] = openArgs;
+assert(assetsOut === BORROW && debtCap === quote.maxUnits && !reduceOnly);
+assert(isAddressEqual(receiver, owner) && fee === 0n && deadline === quote.deadline && wrappedNative === zeroAddress);
+assert.deepEqual(supplies, [{ collateralIndex: BigInt(wethIndex), assets: COLLATERAL }]);
+console.log({
+  market: quote.marketId,
+  maturity: new Date(Number(maturity) * 1000).toISOString(),
+  collateralWeth: formatUnits(COLLATERAL, 18),
+  proceedsUsdc: formatUnits(BORROW, 6),
+  quotedFixedApr: `${quote.quotedAprPercent}%`,
+  maximumDebtUsdc: formatUnits(quote.maxUnits, 6),
+});
+await confirm("Supply WETH and borrow USDC at these terms?");
+for (const requirement of await openPosition.getRequirements()) {
+  if ("sign" in requirement) throw new Error("Unexpected signature requirement");
+  await sendRequirement(requirement, WETH, COLLATERAL, quote.deadline);
+}
+const openedBlock = await sendAndConfirm(openTx, quote.deadline);
+```
+
+If offers are consumed, the deadline passes, or the call exceeds the debt limit, stop and get a fresh quote for review. Do not widen the limit or automatically resubmit. Approvals and authorizations are separate transactions and can remain in place if the borrow fails.
+
+---
+
+## Read the position
+
+Read at the confirmed block to see the result of the fill rather than a stale indexed snapshot. The debt is **units owed at maturity**, not USDC received. The countdown stops at zero; passing maturity does not discharge the debt.
+
+```tsx
+const opened = await positionAt(openedBlock);
+const openedAt = (await client.getBlock({ blockNumber: openedBlock })).timestamp;
+console.log({
+  collateralWeth: formatUnits(opened.collateral[wethIndex] ?? 0n, 18),
+  debtUnits: opened.debt.toString(),
+  faceValueUsdc: formatUnits(opened.debt, 6),
+  secondsToMaturity: String(maturity > openedAt ? maturity - openedAt : 0n),
+});
+```
+
+---
+
+## Fully repay and withdraw collateral
+
+This loan is **prepayable**. Close it before maturity by paying the full face value without taking an order-book offer. The debt is fixed at face value and does not shrink if you repay early, so direct prepayment costs the full term's interest. Read the position again, check the wallet's USDC balance, and use full repayment with a finite spending limit. The bundle repays first and then withdraws the WETH.
+
+```tsx
+const latest = await client.getBlock();
+const fresh = await positionAt(latest.number);
+if (fresh.debt === 0n) throw new Error("No debt to repay");
+assert(fresh.debt <= MAX_REPAY);
+const usdcBalance = await client.readContract({
+  address: USDC,
+  abi: parseAbi(["function balanceOf(address) view returns (uint256)"]),
+  functionName: "balanceOf",
+  args: [owner],
+  blockNumber: latest.number,
+});
+if (usdcBalance < fresh.debt) throw new Error("Fund the wallet with enough USDC to repay the face value");
+
+const closeDeadline = latest.timestamp + 300n;
+const closePosition = midnight.repayWithdrawCollateral({
+  marketData: fresh.market,
+  positionData: fresh,
+  collateralPrices: [], // Full repayment leaves no debt for an LTV check.
+  accountAddress: owner,
+  repay: { type: "full", maxBuyerAssets: fresh.debt },
+  collateralWithdrawals: [{ collateralIndex: BigInt(wethIndex), assets: maxUint256 }],
+  deadline: closeDeadline,
+});
+const closeTx = closePosition.buildTx();
+assert(isAddressEqual(closeTx.to, BUNDLES) && closeTx.data.slice(0, 10) === selectors.close);
+const { args: closeArgs } = decodeFunctionData({ abi: [close], data: closeTx.data });
+const [, units, repayCap, isReduceOnly, repayEnabled, fills, withdrawals, collateralReceiver,
+  referralFee, , , repayDeadline, repaymentNativeToken] = closeArgs;
+assert(units === maxUint256 && repayCap === fresh.debt && isReduceOnly && repayEnabled && fills.length === 0);
+assert(isAddressEqual(collateralReceiver, owner) && referralFee === 0n);
+assert(repayDeadline === closeDeadline && repaymentNativeToken === zeroAddress);
+assert.deepEqual(withdrawals, [{ collateralIndex: BigInt(wethIndex), assets: maxUint256 }]);
+
+console.log({ repayUsdc: formatUnits(fresh.debt, 6), withdrawWeth: formatUnits(fresh.collateral[wethIndex] ?? 0n, 18) });
+await confirm("Repay the full face value and withdraw the WETH?");
+for (const requirement of await closePosition.getRequirements()) {
+  if ("sign" in requirement) throw new Error("Unexpected signature requirement");
+  await sendRequirement(requirement, USDC, fresh.debt, closeDeadline);
+}
+const closedBlock = await sendAndConfirm(closeTx, closeDeadline);
+const closed = await positionAt(closedBlock);
+assert(closed.debt === 0n && closed.credit === 0n && closed.collateral.every((assets) => assets === 0n));
+console.log("Position closed: no debt, credit, or collateral remains");
+```
+
+---
+
+## Origination fees
+
+This example charges no integrator origination fee. If your product adds one, show the borrower the **face value due**, the **net USDC they receive**, the fee and its recipient, and how the fee changes the annualized cost. Any extra debt needed to deliver the same net proceeds uses collateral capacity. See [Midnight fees](https://docs.morpho.org/developers/midnight/concepts/fees/) for charges that can apply on the protocol itself.
+
+This proof of concept does not publish offers, use vaults, refinance debt, sponsor gas, or implement production fee routing.
+
+---
+
+## Summary
+
+You've now learned how to:
+
+- Create scoped policies with a root client while a non-root Turnkey account signs.
+- Find a listed Base market and quote fixed-rate USDC borrowing on Morpho Midnight.
+- Confirm prerequisites before atomically supplying collateral and borrowing within a maximum debt bound.
+- Read debt owed at maturity, prepay at face value, and withdraw collateral.
+
+*Contributed by [Morpho](https://morpho.org)*
